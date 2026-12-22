@@ -1,5 +1,5 @@
 [Unit]
-Description=Media Arr Stack (Radarr + Prowlarr)
+Description=Media Arr Stack (Radarr + Sonarr + Prowlarr)
 After=network-online.target
 
 [Service]

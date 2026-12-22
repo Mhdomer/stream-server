@@ -38,3 +38,24 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    network_mode: host
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+    volumes:
+      - ./sonarr/config:/config
+      - ${DOWNLOADS_DIR}:${DOWNLOADS_DIR}
+      - ${MEDIA_MOUNT_ROOT:-/run/media}:${MEDIA_MOUNT_ROOT:-/run/media}:rslave
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8989/ping || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
