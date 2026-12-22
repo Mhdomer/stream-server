@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Local CLI client to queue movies/TV by IMDb ID into local Radarr or Sonarr."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+IMDB_RE = re.compile(r"(tt\d{5,10})", re.IGNORECASE)
+
+DEFAULT_ARR_DIR = os.environ.get(
+    "MEDIA_ARR_DIR", os.path.expanduser("~/Containers/media-arr")
+)
+RADARR_URL = os.environ.get("RADARR_URL", "http://127.0.0.1:7878").rstrip("/")
+SONARR_URL = os.environ.get("SONARR_URL", "http://127.0.0.1:8989").rstrip("/")
+
+
+def load_api_key(service: str) -> str:
+    env_var = f"{service.upper()}_API_KEY"
+    env_val = os.environ.get(env_var, "").strip()
+    if env_val:
+        return env_val
+    xml_path = os.path.join(DEFAULT_ARR_DIR, service, "config", "config.xml")
+    if not os.path.isfile(xml_path):
+        raise RuntimeError(
+            f"Missing {service} config at {xml_path} (set {env_var} or MEDIA_ARR_DIR)."
+        )
+    key = (ET.parse(xml_path).getroot().findtext("ApiKey") or "").strip()
+    if not key:
+        raise RuntimeError(f"Empty <ApiKey> in {xml_path}.")
+    return key
+
+
+def api_request(base_url: str, api_key: str, path: str, method: str = "GET", payload=None):
+    url = f"{base_url}/api/v3{path}"
+    headers = {"X-Api-Key": api_key, "Accept": "application/json"}
+    body = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        return exc.code, err_body
+
+
+def resolve_profile(profiles: list[dict], requested: str | None) -> dict:
+    if not profiles:
+        raise RuntimeError("No quality profiles configured.")
+    if requested:
+        if requested.isdigit():
+            pid = int(requested)
+            for p in profiles:
+                if p.get("id") == pid:
+                    return p
+        req_low = requested.strip().lower()
+        for p in profiles:
+            if (p.get("name") or "").strip().lower() == req_low:
+                return p
+        names = ", ".join(f"{p['id']}:{p['name']}" for p in profiles)
+        raise RuntimeError(f"Quality profile '{requested}' not found. Available: {names}")
+    for p in profiles:
+        if (p.get("name") or "").strip().lower() == "hd-1080p":
+            return p
+    return profiles[0]
+
+
+def resolve_root_folder(roots: list[dict], requested: str | None) -> str:
+    if not roots:
+        raise RuntimeError("No root folders configured.")
+    if requested:
+        req_norm = os.path.normpath(requested)
+        for r in roots:
+            if os.path.normpath(r.get("path", "")) == req_norm:
+                return r["path"]
+        paths = ", ".join(r.get("path", "") for r in roots)
+        raise RuntimeError(f"Root folder '{requested}' not found. Available: {paths}")
+    return roots[0]["path"]
+
+
+def list_service_info(service: str, base_url: str) -> None:
+    try:
+        key = load_api_key(service)
+        st_p, profiles = api_request(base_url, key, "/qualityprofile")
+        st_r, roots = api_request(base_url, key, "/rootfolder")
+    except Exception as exc:
+        print(f"{service}: unavailable ({exc})")
+        return
+    if st_p != 200 or st_r != 200:
+        print(f"{service}: API error (profiles={st_p}, roots={st_r})")
+        return
+    print(f"=== {service.capitalize()} ({base_url}) ===")
+    print("  Root folders:")
+    for r in roots:
+        free_gb = round((r.get("freeSpace") or 0) / 1e9, 1)
+        print(f"    - {r.get('path')} ({free_gb} GB free)")
+    print("  Quality profiles:")
+    for p in profiles:
+        print(f"    - [{p.get('id')}] {p.get('name')}")
+
+
+def lookup_radarr(imdb_id: str) -> tuple[str, dict] | None:
+    key = load_api_key("radarr")
+    q = urllib.parse.urlencode({"imdbId": imdb_id})
+    st, data = api_request(RADARR_URL, key, f"/movie/lookup/imdb?{q}")
+    if st == 200 and isinstance(data, dict) and data.get("tmdbId"):
+        return key, data
+    return None
+
+
+def lookup_sonarr(imdb_id: str) -> tuple[str, dict] | None:
+    key = load_api_key("sonarr")
+    q = urllib.parse.urlencode({"term": f"imdb:{imdb_id}"})
+    st, data = api_request(SONARR_URL, key, f"/series/lookup?{q}")
+    if st == 200 and isinstance(data, list) and data:
+        for item in data:
+            if (item.get("imdbId") or "").lower() == imdb_id.lower():
+                return key, item
+        if data[0].get("tvdbId"):
+            return key, data[0]
+    return None
+
+
+def queue_movie(imdb_id: str, key: str, movie: dict, args: argparse.Namespace) -> int:
+    st_e, existing = api_request(RADARR_URL, key, "/movie")
+    if st_e == 200 and isinstance(existing, list):
+        for m in existing:
+            if (m.get("imdbId") or "").lower() == imdb_id.lower() or m.get("tmdbId") == movie.get("tmdbId"):
+                print(
+                    f"[Radarr] Already in library: {m.get('title')} ({m.get('year')}) "
+                    f"[id={m.get('id')}, hasFile={m.get('hasFile')}]"
+                )
+                return 0
+
+    _, profiles = api_request(RADARR_URL, key, "/qualityprofile")
+    _, roots = api_request(RADARR_URL, key, "/rootfolder")
+    profile = resolve_profile(profiles, args.profile)
+    root_path = resolve_root_folder(roots, args.root)
+
+    payload = {
+        "title": movie["title"],
+        "tmdbId": movie["tmdbId"],
+        "imdbId": movie.get("imdbId") or imdb_id,
+        "year": movie.get("year"),
+        "qualityProfileId": profile["id"],
+        "rootFolderPath": root_path,
+        "monitored": True,
+        "minimumAvailability": "released",
+        "addOptions": {"searchForMovie": not args.no_search},
+    }
+
+    action = "DRY-RUN" if args.dry_run else "POST"
+    print(
+        f"[Radarr] {action}: {payload['title']} ({payload['year']}) [{payload['imdbId']}]\n"
+        f"  profile: [{profile['id']}] {profile['name']}\n"
+        f"  root:    {root_path}\n"
+        f"  search:  {not args.no_search}"
+    )
+    if args.dry_run:
+        return 0
+
+    st, res = api_request(RADARR_URL, key, "/movie", method="POST", payload=payload)
+    if st in (200, 201):
+        print(f"[Radarr] Added successfully (id={res.get('id')}, path={res.get('path')}).")
+        return 0
+    print(f"[Radarr] Failed (HTTP {st}): {res}", file=sys.stderr)
+    return 1
+
+
+def queue_series(imdb_id: str, key: str, series: dict, args: argparse.Namespace) -> int:
+    st_e, existing = api_request(SONARR_URL, key, "/series")
+    if st_e == 200 and isinstance(existing, list):
+        for s in existing:
+            if (s.get("imdbId") or "").lower() == imdb_id.lower() or s.get("tvdbId") == series.get("tvdbId"):
+                print(
+                    f"[Sonarr] Already in library: {s.get('title')} ({s.get('year')}) "
+                    f"[id={s.get('id')}]"
+                )
+                return 0
+
+    _, profiles = api_request(SONARR_URL, key, "/qualityprofile")
+    _, roots = api_request(SONARR_URL, key, "/rootfolder")
+    profile = resolve_profile(profiles, args.profile)
+    root_path = resolve_root_folder(roots, args.root)
+
+    payload = {
+        "title": series["title"],
+        "tvdbId": series["tvdbId"],
+        "imdbId": series.get("imdbId") or imdb_id,
+        "year": series.get("year"),
+        "qualityProfileId": profile["id"],
+        "rootFolderPath": root_path,
+        "monitored": True,
+        "seasonFolder": True,
+        "seasons": series.get("seasons", []),
+        "addOptions": {
+            "monitor": "all",
+            "searchForMissingEpisodes": not args.no_search,
+            "searchForCutoffUnmetEpisodes": False,
+        },
+    }
+
+    action = "DRY-RUN" if args.dry_run else "POST"
+    print(
+        f"[Sonarr] {action}: {payload['title']} ({payload['year']}) [{payload['imdbId']}]\n"
+        f"  profile: [{profile['id']}] {profile['name']}\n"
+        f"  root:    {root_path}\n"
+        f"  search:  {not args.no_search}"
+    )
+    if args.dry_run:
+        return 0
+
+    st, res = api_request(SONARR_URL, key, "/series", method="POST", payload=payload)
+    if st in (200, 201):
+        print(f"[Sonarr] Added successfully (id={res.get('id')}, path={res.get('path')}).")
+        return 0
+    print(f"[Sonarr] Failed (HTTP {st}): {res}", file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Queue a movie or TV series into local Radarr/Sonarr by IMDb ID."
+    )
+    parser.add_argument("imdb", nargs="?", help="IMDb ID (e.g. tt0816692) or IMDb URL")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--movie", action="store_true", help="Force Radarr lookup")
+    mode.add_argument("--tv", action="store_true", help="Force Sonarr lookup")
+    parser.add_argument("--profile", help="Quality profile name or numeric ID (default: HD-1080p)")
+    parser.add_argument("--root", help="Root folder path override (default: first configured root)")
+    parser.add_argument("--no-search", action="store_true", help="Add monitored without triggering search")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="Lookup and show planned API call without adding")
+    parser.add_argument("--list-profiles", action="store_true", help="List Radarr/Sonarr profiles and root folders")
+    args = parser.parse_args()
+
+    if args.list_profiles:
+        list_service_info("radarr", RADARR_URL)
+        list_service_info("sonarr", SONARR_URL)
+        return 0
+
+    if not args.imdb:
+        parser.error("Provide an IMDb ID (e.g. media-queue tt0816692) or --list-profiles.")
+
+    match = IMDB_RE.search(args.imdb)
+    if not match:
+        print(f"Invalid IMDb ID: '{args.imdb}' (expected format like tt0816692).", file=sys.stderr)
+        return 2
+    imdb_id = match.group(1).lower()
+
+    try:
+        if args.tv:
+            hit = lookup_sonarr(imdb_id)
+            if not hit:
+                print(f"[Sonarr] No series found for {imdb_id}.", file=sys.stderr)
+                return 1
+            return queue_series(imdb_id, hit[0], hit[1], args)
+
+        if args.movie:
+            hit = lookup_radarr(imdb_id)
+            if not hit:
+                print(f"[Radarr] No movie found for {imdb_id}.", file=sys.stderr)
+                return 1
+            return queue_movie(imdb_id, hit[0], hit[1], args)
+
+        hit = lookup_radarr(imdb_id)
+        if hit:
+            return queue_movie(imdb_id, hit[0], hit[1], args)
+
+        hit = lookup_sonarr(imdb_id)
+        if hit:
+            return queue_series(imdb_id, hit[0], hit[1], args)
+
+        print(f"No movie or series found in local Radarr/Sonarr metadata for {imdb_id}.", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as exc:
+        print(f"Connection error talking to local Radarr/Sonarr: {exc}", file=sys.stderr)
+        return 1
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

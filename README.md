@@ -16,6 +16,7 @@ Pairs with [Mhdomer/stremio-dual-subtitles](https://github.com/Mhdomer/stremio-d
 ## Repository Layout
 
 - `bin/media-ingest`: NVMe-first automated ingest pipeline (`qBittorrent` AutoRun hook + manual CLI)
+- `bin/media-queue`: Local Radarr/Sonarr CLI client to queue movies or TV series by IMDb ID (`--dry-run`, `--profile`, `--no-search`)
 - `bin/tv-audio`: Safe Stereo AAC track adder with `ffprobe` verification
 - `bin/eject-hdd`: Cache flush, Samba share lock release, unmount, and USB drive power-off
 - `bin/stremio-addon-install`: Push any Stremio addon manifest directly to your cloud account
