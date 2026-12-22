@@ -1,0 +1,12 @@
+[Unit]
+Description=qBittorrent-nox local headless daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/qbittorrent-nox --profile=%h/.config/qbittorrent-nox --webui-port=8080
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

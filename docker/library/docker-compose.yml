@@ -1,0 +1,87 @@
+services:
+  audiobookshelf:
+    image: ghcr.io/advplyr/audiobookshelf:latest
+    container_name: audiobookshelf
+    user: "${PUID:-1000}:${PGID:-1000}"
+    restart: unless-stopped
+    mem_limit: 768m
+    ports:
+      - "13378:80"
+    environment:
+      - TZ=${TZ:-UTC}
+    volumes:
+      - ./audiobookshelf/config:/config
+      - ./audiobookshelf/metadata:/metadata
+      - ${AUDIOBOOKS_DIR}:/audiobooks
+      - ${PODCASTS_DIR}:/podcasts
+      - ${BOOKS_DIR}:/books:ro
+
+  bookorbit-db:
+    image: pgvector/pgvector:pg18-trixie
+    container_name: bookorbit-db
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - ./bookorbit/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+
+  bookorbit:
+    image: ghcr.io/bookorbit/bookorbit:latest
+    container_name: bookorbit-app
+    restart: unless-stopped
+    init: true
+    mem_limit: 1536m
+    ports:
+      - "6060:3000"
+    depends_on:
+      bookorbit-db:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      POSTGRES_HOST: bookorbit-db
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      JWT_SECRET: ${JWT_SECRET}
+      SETUP_BOOTSTRAP_TOKEN: ${SETUP_BOOTSTRAP_TOKEN}
+      MIGRATION_ENCRYPTION_KEY: ${MIGRATION_ENCRYPTION_KEY}
+      EMAIL_ENCRYPTION_KEY: ${EMAIL_ENCRYPTION_KEY}
+      AI_ENCRYPTION_KEY: ${AI_ENCRYPTION_KEY}
+      BOOK_REQUEST_ENCRYPTION_KEY: ${BOOK_REQUEST_ENCRYPTION_KEY}
+      APP_URL: ${BOOKORBIT_APP_URL}
+      CLIENT_URL: ${BOOKORBIT_APP_URL}
+      TZ: ${TZ:-UTC}
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      NODE_MAX_OLD_SPACE_SIZE: "1024"
+      BOOK_DOCK_PATH: /bookdrop
+    volumes:
+      - ./bookorbit/app:/data
+      - ${BOOKS_DIR}:/books
+      - ${BOOKDROP_DIR}:/bookdrop
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 30s

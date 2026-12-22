@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Install a Stremio addon manifest directly into your Stremio cloud account via API."""
+
+import getpass
+import json
+import sys
+import urllib.request
+
+DEFAULT_MANIFEST = "https://stremio-dual-subtitles-one.vercel.app/ara%7Cind/manifest.json"
+
+
+def main():
+    manifest_url = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_MANIFEST
+    print(f"Target Addon Manifest: {manifest_url}\n")
+
+    email = input("Stremio Email: ").strip()
+    password = getpass.getpass("Stremio Password: ")
+
+    login_payload = json.dumps({"email": email, "password": password}).encode("utf-8")
+    login_req = urllib.request.Request(
+        "https://api.strem.io/api/login",
+        data=login_payload,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(login_req) as resp:
+            login_data = json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"Error connecting to Stremio API: {e}")
+        return
+
+    if "error" in login_data:
+        print(f"Login failed: {login_data['error'].get('message', 'Unknown error')}")
+        return
+
+    auth_key = login_data["result"]["authKey"]
+    print(f"Logged in as: {login_data['result']['user']['email']}")
+
+    print("Fetching addon manifest...")
+    try:
+        manifest_req = urllib.request.Request(manifest_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(manifest_req) as resp:
+            manifest = json.loads(resp.read().decode())
+    except Exception as e:
+        print(f"Failed to fetch manifest from {manifest_url}: {e}")
+        return
+
+    print("Fetching current installed addons...")
+    get_payload = json.dumps({"type": "AddonCollectionGet", "authKey": auth_key}).encode("utf-8")
+    get_req = urllib.request.Request(
+        "https://api.strem.io/api/addonCollectionGet",
+        data=get_payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(get_req) as resp:
+        collection_data = json.loads(resp.read().decode())
+
+    addons = collection_data.get("result", {}).get("addons", [])
+    existing = [
+        a for a in addons
+        if a.get("transportUrl") == manifest_url
+        or (a.get("manifest") and a["manifest"].get("id") == manifest.get("id"))
+    ]
+    if existing:
+        print("Addon is already installed in your collection.")
+        return
+
+    addons.append({"transportUrl": manifest_url, "manifest": manifest})
+
+    print("Syncing updated addon list to Stremio cloud...")
+    set_payload = json.dumps({"type": "AddonCollectionSet", "authKey": auth_key, "addons": addons}).encode("utf-8")
+    set_req = urllib.request.Request(
+        "https://api.strem.io/api/addonCollectionSet",
+        data=set_payload,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(set_req) as resp:
+        set_data = json.loads(resp.read().decode())
+
+    if set_data.get("result", {}).get("success"):
+        print(f"\nSUCCESS: Installed '{manifest.get('name', 'Dual Subtitles')}' to your Stremio account.")
+    else:
+        print(f"Failed to update collection: {set_data}")
+
+
+if __name__ == "__main__":
+    main()

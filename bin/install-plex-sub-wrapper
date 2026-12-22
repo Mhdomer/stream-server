@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN="/usr/lib/plexmediaserver/Plex Transcoder"
+REAL="/usr/lib/plexmediaserver/Plex Transcoder.real"
+
+if [[ ! -f "$BIN" ]]; then
+    echo "Plex Transcoder not found at $BIN" >&2
+    exit 0
+fi
+
+# Only wrap when $BIN is an ELF binary (fresh install or after pacman upgrade)
+if [[ "$(head -c 4 "$BIN" | od -An -tx1 | tr -d " \n")" == "7f454c46" ]]; then
+    mv -f "$BIN" "$REAL"
+    cat <<"WRAP" > "$BIN"
+#!/usr/bin/env bash
+FONT_SCALE="1.400000"
+[[ -r /etc/plex-sub-size.conf ]] && source /etc/plex-sub-size.conf
+args=()
+for arg in "$@"; do
+    if [[ "$arg" =~ (.*inlineass=font_scale=)([0-9.]+)(.*) ]]; then
+        arg="${BASH_REMATCH[1]}${FONT_SCALE}${BASH_REMATCH[3]}"
+    fi
+    args+=("$arg")
+done
+exec "/usr/lib/plexmediaserver/Plex Transcoder.real" "${args[@]}"
+WRAP
+    chmod 0755 "$BIN"
+    chown root:root "$BIN"
+fi

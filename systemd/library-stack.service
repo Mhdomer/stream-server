@@ -1,0 +1,13 @@
+[Unit]
+Description=Personal Library Stack (Audiobookshelf + BookOrbit)
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/Containers/library
+ExecStart=/usr/bin/docker compose --project-directory %h/Containers/library up -d
+ExecStop=/usr/bin/docker compose --project-directory %h/Containers/library stop
+
+[Install]
+WantedBy=default.target

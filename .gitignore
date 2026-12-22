@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+*.token
+*.log
+*.srt
+*.bak
+.DS_Store
+__pycache__/

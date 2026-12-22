@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Add a default Stereo AAC audio track to video files for Smart TV Direct Play."""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+
+VIDEO_EXTS = {".mp4", ".mkv", ".m4v", ".mov"}
+PLEX_TOKEN_FILE = os.path.expanduser("~/.config/tv-audio/plex.token")
+
+
+def probe(path: str) -> dict:
+    res = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-print_format", "json",
+            "-show_format", "-show_streams", path,
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    return json.loads(res.stdout)
+
+
+def collect_videos(inputs: list[str]) -> list[str]:
+    files = []
+    for item in inputs:
+        path = os.path.abspath(item)
+        if os.path.isfile(path):
+            files.append(path)
+        elif os.path.isdir(path):
+            for dp, _, names in sorted(os.walk(path)):
+                for name in sorted(names):
+                    if os.path.splitext(name)[1].lower() in VIDEO_EXTS and ".aac.tmp." not in name:
+                        files.append(os.path.join(dp, name))
+        else:
+            print(f"Not found: {item}", file=sys.stderr)
+    return files
+
+
+def load_plex_token() -> str:
+    env_token = os.environ.get("PLEX_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    if os.path.isfile(PLEX_TOKEN_FILE):
+        with open(PLEX_TOKEN_FILE, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    return ""
+
+
+def refresh_plex(sections: tuple[int, ...] = (1, 2)) -> None:
+    token = load_plex_token()
+    if not token:
+        return
+    for sec in sections:
+        url = f"http://127.0.0.1:32400/library/sections/{sec}/refresh?X-Plex-Token={token}"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                if resp.status == 200:
+                    print(f"Plex section {sec} refreshed (HTTP 200)")
+        except Exception as exc:
+            print(f"Plex section {sec} refresh skipped: {exc}", file=sys.stderr)
+
+
+def convert_file(src: str, bitrate: str, dry_run: bool) -> str:
+    info = probe(src)
+    orig_dur = float(info["format"]["duration"])
+    orig_size = int(info["format"]["size"])
+    audio_streams = [s for s in info["streams"] if s.get("codec_type") == "audio"]
+
+    if not audio_streams:
+        return "no_audio"
+
+    first = audio_streams[0]
+    if first.get("codec_name") == "aac" and first.get("channels") == 2:
+        print(f"SKIP (already Stereo AAC): {os.path.basename(src)}")
+        return "skipped"
+
+    codec_desc = f"{first.get('codec_name')}/{first.get('channels')}ch"
+    if dry_run:
+        print(f"DRY-RUN would convert ({codec_desc} -> aac/2ch + original): {src}")
+        return "dry_run"
+
+    ext = os.path.splitext(src)[1].lower()
+    tmp = f"{src}.aac.tmp{ext}"
+    bak = f"{src}.bak"
+
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-stats", "-i", src,
+        "-map", "0:v:0", "-map", "0:a:0", "-map", "0:a:0", "-map", "0:s?",
+        "-c:v", "copy",
+        "-c:a:0", "aac", "-ac:a:0", "2", "-b:a:0", bitrate,
+        "-metadata:s:a:0", "title=Stereo AAC", "-disposition:a:0", "default",
+        "-c:a:1", "copy",
+        "-metadata:s:a:1", "title=Original Surround", "-disposition:a:1", "none",
+        "-c:s", "copy",
+    ]
+    if ext in (".mp4", ".m4v", ".mov"):
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(tmp)
+
+    print(f"CONVERTING ({codec_desc}): {os.path.basename(src)} ({orig_dur:.1f}s, {orig_size / 1e9:.2f}GB)")
+    try:
+        proc = subprocess.run(cmd)
+        if proc.returncode != 0:
+            raise RuntimeError(f"ffmpeg exited with {proc.returncode}")
+
+        new_info = probe(tmp)
+        new_dur = float(new_info["format"]["duration"])
+        new_size = int(new_info["format"]["size"])
+        new_video = [s for s in new_info["streams"] if s.get("codec_type") == "video"]
+        new_audio = [s for s in new_info["streams"] if s.get("codec_type") == "audio"]
+        if not (
+            new_video
+            and new_audio
+            and new_audio[0].get("codec_name") == "aac"
+            and new_audio[0].get("channels") == 2
+            and abs(new_dur - orig_dur) <= 2.0
+            and new_size >= orig_size * 0.90
+        ):
+            raise RuntimeError(
+                f"verification failed (dur {new_dur:.1f}s vs {orig_dur:.1f}s, size {new_size} vs {orig_size})"
+            )
+
+        os.rename(src, bak)
+        os.rename(tmp, src)
+        os.remove(bak)
+        print(f"DONE: {os.path.basename(src)} ({new_dur:.1f}s, {new_size / 1e9:.2f}GB)")
+        return "converted"
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Add a default Stereo AAC track (keeping original video, surround audio, and subs)."
+    )
+    parser.add_argument("paths", nargs="+", help="Video file(s) or directories to scan")
+    parser.add_argument("-b", "--bitrate", default="192k", help="AAC stereo bitrate (default: 192k)")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="Report which files need conversion without writing")
+    parser.add_argument("--no-refresh", action="store_true", help="Skip Plex library refresh after conversion")
+    args = parser.parse_args()
+
+    videos = collect_videos(args.paths)
+    if not videos:
+        print("No video files found.", file=sys.stderr)
+        return 1
+
+    converted = 0
+    failed = 0
+    for path in videos:
+        try:
+            result = convert_file(path, args.bitrate, args.dry_run)
+            if result == "converted":
+                converted += 1
+        except KeyboardInterrupt:
+            print("\nAborted cleanly (original file untouched).", file=sys.stderr)
+            return 130
+        except Exception as exc:
+            print(f"FAIL: {os.path.basename(path)}: {exc}", file=sys.stderr)
+            failed += 1
+
+    if converted > 0 and not args.no_refresh:
+        refresh_plex()
+
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Safely flush write cache, close idle Samba share locks, unmount, and power off an external USB drive.
+# Override defaults via $1 (label, mount path, or block device), HDD_UUID, or SMB_SHARE.
+set -euo pipefail
+
+TARGET_INPUT="${1:-My HDD}"
+TARGET_UUID="${HDD_UUID:-}"
+SMB_SHARE="${SMB_SHARE:-MyHDD}"
+
+PART_DEV=""
+TARGET_NAME="$TARGET_INPUT"
+
+if [ -b "$TARGET_INPUT" ]; then
+    PART_DEV=$(readlink -f "$TARGET_INPUT")
+    TARGET_NAME=$(lsblk -no LABEL "$PART_DEV" 2>/dev/null || basename "$PART_DEV")
+elif [ -d "$TARGET_INPUT" ]; then
+    PART_DEV=$(findmnt -n -o SOURCE "$TARGET_INPUT" 2>/dev/null || true)
+    TARGET_NAME=$(basename "$TARGET_INPUT")
+elif [ -n "$TARGET_UUID" ] && [ -e "/dev/disk/by-uuid/$TARGET_UUID" ]; then
+    PART_DEV=$(readlink -f "/dev/disk/by-uuid/$TARGET_UUID")
+    TARGET_NAME=$(lsblk -no LABEL "$PART_DEV" 2>/dev/null || echo "$TARGET_INPUT")
+elif [ -e "/dev/disk/by-label/$TARGET_INPUT" ]; then
+    PART_DEV=$(readlink -f "/dev/disk/by-label/$TARGET_INPUT")
+    TARGET_NAME="$TARGET_INPUT"
+elif [ -d "/run/media/${USER:-$LOGNAME}/$TARGET_INPUT" ]; then
+    PART_DEV=$(findmnt -n -o SOURCE "/run/media/${USER:-$LOGNAME}/$TARGET_INPUT" 2>/dev/null || true)
+    TARGET_NAME="$TARGET_INPUT"
+fi
+
+if [ -z "$PART_DEV" ] || [ ! -b "$PART_DEV" ]; then
+    notify-send -u low -t 3000 -a "Drive Eject" "Drive Not Connected" "Drive '$TARGET_NAME' is not connected or already safely detached." 2>/dev/null || true
+    echo "Drive '$TARGET_NAME' is not connected or already safely detached."
+    exit 0
+fi
+
+notify-send -u normal -t 3000 -a "Drive Eject" "Syncing Write Cache" "Flushing disk cache for '$TARGET_NAME'..." 2>/dev/null || true
+echo "Flushing filesystem buffers to '$TARGET_NAME' ($PART_DEV)..."
+sync
+
+MOUNT_POINT=$(findmnt -n -o TARGET "$PART_DEV" 2>/dev/null || true)
+if [ -n "$MOUNT_POINT" ]; then
+    if [ -n "$SMB_SHARE" ] && systemctl is-active --quiet smb.service 2>/dev/null; then
+        sudo -n /usr/bin/smbcontrol smbd close-share "$SMB_SHARE" >/dev/null 2>&1 && sleep 0.5 || true
+    fi
+    echo "Unmounting $MOUNT_POINT..."
+    ERR_TMP=$(mktemp)
+    if ! udisksctl unmount -b "$PART_DEV" >/dev/null 2>"$ERR_TMP"; then
+        ERR_MSG=$(cat "$ERR_TMP" 2>/dev/null || echo "Filesystem is busy")
+        rm -f "$ERR_TMP"
+        notify-send -u critical -t 7000 -a "Drive Eject" "Eject Blocked (Drive Busy)" "Could not unmount '$TARGET_NAME'." 2>/dev/null || true
+        echo "Failed to unmount $PART_DEV: $ERR_MSG" >&2
+        echo "Check open handles with: lsof +D \"$MOUNT_POINT\"" >&2
+        exit 1
+    fi
+    rm -f "$ERR_TMP"
+fi
+
+PARENT_NAME=$(lsblk -no PKNAME "$PART_DEV" 2>/dev/null || true)
+if [ -n "$PARENT_NAME" ] && [ -b "/dev/$PARENT_NAME" ]; then
+    PARENT_DEV="/dev/$PARENT_NAME"
+else
+    PARENT_DEV="$PART_DEV"
+fi
+
+echo "Powering off parent drive ($PARENT_DEV)..."
+if udisksctl power-off -b "$PARENT_DEV" >/dev/null 2>&1; then
+    notify-send -u normal -t 6000 -a "Drive Eject" "Safe to Disconnect" "'$TARGET_NAME' cache flushed, heads parked, and power cut." 2>/dev/null || true
+    echo "[Safe to Unplug] '$TARGET_NAME' heads parked and power safely cut."
+else
+    notify-send -u normal -t 6000 -a "Drive Eject" "Unmounted Safely" "'$TARGET_NAME' unmounted cleanly." 2>/dev/null || true
+    echo "[Safe to Unplug] '$TARGET_NAME' unmounted cleanly."
+fi

@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch /run/media for udisks2 user mount dirs
+
+[Path]
+PathChanged=/run/media
+
+[Install]
+WantedBy=multi-user.target
