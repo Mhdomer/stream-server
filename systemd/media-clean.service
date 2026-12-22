@@ -1,0 +1,7 @@
+[Unit]
+Description=Clean verified completed qBittorrent NVMe files after HDD import
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/media-clean --min-age 10

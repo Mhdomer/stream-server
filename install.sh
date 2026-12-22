@@ -5,7 +5,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TARGET_BIN="${HOME}/.local/bin"
 mkdir -p "$TARGET_BIN"
 
-for script in media-ingest media-queue tv-audio eject-hdd stremio-addon-install; do
+for script in media-ingest media-queue media-clean tv-audio eject-hdd stremio-addon-install; do
   chmod +x "${REPO_DIR}/bin/${script}"
   ln -sf "${REPO_DIR}/bin/${script}" "${TARGET_BIN}/${script}"
   echo "Linked ${TARGET_BIN}/${script} -> ${REPO_DIR}/bin/${script}"

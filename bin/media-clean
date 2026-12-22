@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Safe NVMe & qBittorrent cleanup after verified import to external HDD.
+
+Deletes completed torrents (and their NVMe files under ~/Downloads) ONLY when:
+  1. External HDD Movies/TV folders are mounted.
+  2. No media-ingest / dualsub / ffsubsync job is actively running.
+  3. Torrent is 100% complete and older than --min-age minutes (default: 10).
+  4. Destination copy on external HDD is verified:
+       - radarr / sonarr category: hash is NOT in *arr queue, hash IS in *arr
+         downloadFolderImported history, and the imported file exists on HDD.
+       - manual category (blank / prowlarr): every video file in the torrent
+         exists on HDD Movies/ or tv series-anime/ with exact matching byte size.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".mov", ".avi"}
+
+DEFAULT_USER = os.environ.get("USER") or os.path.basename(os.path.expanduser("~"))
+HDD_ROOT = os.environ.get("MEDIA_HDD_ROOT", f"/run/media/{DEFAULT_USER}/My HDD")
+HDD_MOVIES = os.environ.get("MEDIA_MOVIES_DIR", os.path.join(HDD_ROOT, "Movies"))
+HDD_SERIES = os.environ.get("MEDIA_SERIES_DIR", os.path.join(HDD_ROOT, "tv series-anime"))
+DOWNLOADS_DIR = os.path.realpath(os.environ.get("DOWNLOADS_DIR", os.path.expanduser("~/Downloads")))
+
+ARR_DIR = os.environ.get("MEDIA_ARR_DIR", os.path.expanduser("~/Containers/media-arr"))
+QBT_URL = os.environ.get("QBT_URL", "http://127.0.0.1:8080").rstrip("/")
+RADARR_URL = os.environ.get("RADARR_URL", "http://127.0.0.1:7878").rstrip("/")
+SONARR_URL = os.environ.get("SONARR_URL", "http://127.0.0.1:8989").rstrip("/")
+LOG_FILE = os.path.expanduser("~/.local/state/media-clean.log")
+
+COMPLETED_STATES = {"stalledUP", "queuedUP", "uploading", "pausedUP", "stoppedUP", "forcedUP"}
+
+
+def log(msg: str) -> None:
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{stamp}] {msg}"
+    print(line, flush=True)
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def load_arr_key(service: str) -> str | None:
+    env_val = os.environ.get(f"{service.upper()}_API_KEY", "").strip()
+    if env_val:
+        return env_val
+    xml_path = os.path.join(ARR_DIR, service, "config", "config.xml")
+    if not os.path.isfile(xml_path):
+        return None
+    try:
+        return (ET.parse(xml_path).getroot().findtext("ApiKey") or "").strip() or None
+    except Exception:
+        return None
+
+
+def http_json(url: str, headers: dict | None = None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def ingest_busy() -> bool:
+    try:
+        out = subprocess.run(
+            ["pgrep", "-f", r"(media-ingest|stremio-dual-subtitles/cli\.js|ffsubsync)"],
+            capture_output=True,
+            text=True,
+        )
+        pids = [p for p in out.stdout.split() if p.isdigit() and int(p) != os.getpid()]
+        return bool(pids)
+    except Exception:
+        return False
+
+
+def fetch_arr_state(service: str, base_url: str) -> tuple[set[str], dict[str, str]]:
+    """Return (active_queue_hashes, imported_hash_to_dest_path) with lowercase hashes."""
+    key = load_arr_key(service)
+    if not key:
+        return set(), {}
+    hdr = {"X-Api-Key": key}
+    queue_hashes: set[str] = set()
+    imported: dict[str, str] = {}
+
+    q = http_json(f"{base_url}/api/v3/queue?pageSize=200", hdr)
+    for rec in q.get("records", []):
+        dl_id = (rec.get("downloadId") or "").strip().lower()
+        if dl_id:
+            queue_hashes.add(dl_id)
+
+    hist = http_json(
+        f"{base_url}/api/v3/history?pageSize=200&sortKey=date&sortDirection=descending",
+        hdr,
+    )
+    for rec in hist.get("records", []):
+        if rec.get("eventType") == "downloadFolderImported":
+            dl_id = (rec.get("downloadId") or "").strip().lower()
+            imported_path = (rec.get("data") or {}).get("importedPath") or ""
+            if dl_id and dl_id not in imported:
+                imported[dl_id] = imported_path
+    return queue_hashes, imported
+
+
+def collect_videos(path: str) -> list[tuple[str, int]]:
+    if os.path.isfile(path):
+        ext = os.path.splitext(path)[1].lower()
+        return [(os.path.basename(path), os.path.getsize(path))] if ext in VIDEO_EXTS else []
+    if not os.path.isdir(path):
+        return []
+    out = []
+    for dp, dirs, names in os.walk(path):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in names:
+            if "sample" in name.lower():
+                continue
+            if os.path.splitext(name)[1].lower() in VIDEO_EXTS:
+                full = os.path.join(dp, name)
+                out.append((name, os.path.getsize(full)))
+    return out
+
+
+def verify_manual_on_hdd(content_path: str) -> tuple[bool, str]:
+    videos = collect_videos(content_path)
+    if not videos:
+        return False, "no video files found in NVMe source"
+
+    base_name = os.path.basename(content_path.rstrip("/"))
+    stem = os.path.splitext(base_name)[0]
+    candidate_dirs = [
+        os.path.join(HDD_MOVIES, base_name),
+        os.path.join(HDD_MOVIES, stem),
+        os.path.join(HDD_SERIES, base_name),
+        HDD_SERIES,
+    ]
+    hdd_files: dict[str, int] = {}
+    for cdir in candidate_dirs:
+        if os.path.isdir(cdir):
+            for dp, _, names in os.walk(cdir):
+                for name in names:
+                    if os.path.splitext(name)[1].lower() in VIDEO_EXTS:
+                        full = os.path.join(dp, name)
+                        try:
+                            hdd_files[name] = os.path.getsize(full)
+                        except OSError:
+                            pass
+
+    for vname, vsize in videos:
+        if hdd_files.get(vname) != vsize:
+            return False, f"missing or size mismatch on HDD for {vname}"
+    return True, f"verified {len(videos)} video file(s) on HDD"
+
+
+def delete_qbt_torrent(t_hash: str) -> None:
+    data = urllib.parse.urlencode({"hashes": t_hash, "deleteFiles": "true"}).encode("utf-8")
+    req = urllib.request.Request(f"{QBT_URL}/api/v2/torrents/delete", data=data, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"qBittorrent delete returned HTTP {resp.status}")
+
+
+def cleanup_leftover_download_dir(content_path: str) -> None:
+    """Remove leftover torrent subfolder in ~/Downloads once qBittorrent deletes the video(s)."""
+    if not content_path:
+        return
+    time.sleep(0.5)
+    real = os.path.realpath(content_path)
+    if not real.startswith(DOWNLOADS_DIR + os.sep):
+        return
+    if os.path.isdir(real):
+        # Never remove if any video file still exists inside
+        if collect_videos(real):
+            return
+        try:
+            shutil.rmtree(real)
+        except OSError:
+            pass
+    else:
+        # Single-file torrent: clean matching sidecar .ara.ind.srt if video is gone
+        if not os.path.exists(real):
+            stem = os.path.splitext(real)[0]
+            for suffix in (".ara.ind.srt", ".ar.id.srt", ".id.srt"):
+                cand = stem + suffix
+                if os.path.isfile(cand):
+                    try:
+                        os.remove(cand)
+                    except OSError:
+                        pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Clean completed qBittorrent NVMe files once verified on external HDD."
+    )
+    parser.add_argument(
+        "--min-age",
+        type=float,
+        default=10.0,
+        help="Minimum minutes after download completion before cleaning (default: 10)",
+    )
+    parser.add_argument(
+        "--now",
+        action="store_true",
+        help="Ignore --min-age wait (still requires 100%% completion and HDD import verification)",
+    )
+    parser.add_argument(
+        "--only-paused",
+        action="store_true",
+        help="Only clean torrents already paused/stopped after seeding cap (pausedUP/stoppedUP)",
+    )
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Report eligible torrents and reclaimable GB without deleting anything",
+    )
+    args = parser.parse_args()
+
+    if not os.path.isdir(HDD_MOVIES) or not os.path.isdir(HDD_SERIES):
+        log(f"External HDD not mounted ({HDD_ROOT}); skipping cleanup.")
+        return 0
+
+    if ingest_busy():
+        log("Active media-ingest / dualsub / ffsubsync process detected; skipping cleanup.")
+        return 0
+
+    try:
+        torrents = http_json(f"{QBT_URL}/api/v2/torrents/info")
+    except Exception as exc:
+        log(f"Cannot reach qbittorrent-nox at {QBT_URL}: {exc}")
+        return 1
+
+    if not torrents:
+        log("No torrents in qbittorrent-nox.")
+        return 0
+
+    try:
+        radarr_q, radarr_imp = fetch_arr_state("radarr", RADARR_URL)
+    except Exception as exc:
+        log(f"WARN Radarr API unavailable ({exc}); will skip radarr-category torrents.")
+        radarr_q, radarr_imp = set(), {}
+
+    try:
+        sonarr_q, sonarr_imp = fetch_arr_state("sonarr", SONARR_URL)
+    except Exception as exc:
+        log(f"WARN Sonarr API unavailable ({exc}); will skip sonarr-category torrents.")
+        sonarr_q, sonarr_imp = set(), {}
+
+    now = time.time()
+    min_age_secs = 0.0 if args.now else args.min_age * 60.0
+    freed_bytes = 0
+    cleaned_count = 0
+
+    for t in torrents:
+        t_hash = (t.get("hash") or "").strip().lower()
+        name = t.get("name") or t_hash
+        cat = (t.get("category") or "").strip().lower()
+        state = t.get("state") or ""
+        prog = float(t.get("progress") or 0.0)
+        size = int(t.get("total_size") or 0)
+        content_path = t.get("content_path") or ""
+        comp_on = int(t.get("completion_on") or 0)
+
+        if prog < 0.9999 or state not in COMPLETED_STATES:
+            log(f"SKIP [active {prog*100:.1f}% {state}]: {name}")
+            continue
+
+        if args.only_paused and state not in {"pausedUP", "stoppedUP"}:
+            log(f"SKIP [still seeding {state}]: {name}")
+            continue
+
+        age_secs = (now - comp_on) if comp_on > 0 else 0.0
+        if age_secs < min_age_secs:
+            rem_m = (min_age_secs - age_secs) / 60.0
+            log(f"SKIP [cooling down, {rem_m:.1f}m left]: {name}")
+            continue
+
+        verified = False
+        reason = ""
+        if cat in {"radarr", "radarr-movies"}:
+            if t_hash in radarr_q:
+                reason = "still in Radarr queue"
+            elif t_hash in radarr_imp:
+                imp_path = radarr_imp[t_hash]
+                if imp_path and os.path.isfile(imp_path) and os.path.getsize(imp_path) > 0:
+                    verified = True
+                    reason = f"Radarr imported -> {imp_path}"
+                else:
+                    reason = f"Radarr history found but file missing on HDD ({imp_path})"
+            else:
+                reason = "not yet in Radarr downloadFolderImported history"
+        elif cat in {"sonarr", "tv-sonarr"}:
+            if t_hash in sonarr_q:
+                reason = "still in Sonarr queue"
+            elif t_hash in sonarr_imp:
+                imp_path = sonarr_imp[t_hash]
+                if imp_path and os.path.isfile(imp_path) and os.path.getsize(imp_path) > 0:
+                    verified = True
+                    reason = f"Sonarr imported -> {imp_path}"
+                else:
+                    reason = f"Sonarr history found but file missing on HDD ({imp_path})"
+            else:
+                reason = "not yet in Sonarr downloadFolderImported history"
+        else:
+            verified, reason = verify_manual_on_hdd(content_path)
+
+        if not verified:
+            log(f"SKIP [{reason}]: {name}")
+            continue
+
+        size_gb = size / 1e9
+        if args.dry_run:
+            log(f"DRY-RUN CLEAN ({size_gb:.2f} GB) [{reason}]: {name}")
+        else:
+            delete_qbt_torrent(t_hash)
+            cleanup_leftover_download_dir(content_path)
+            log(f"CLEANED ({size_gb:.2f} GB) [{reason}]: {name}")
+        freed_bytes += size
+        cleaned_count += 1
+
+    action = "Would reclaim" if args.dry_run else "Reclaimed"
+    log(f"=== media-clean done: {action} {freed_bytes/1e9:.2f} GB across {cleaned_count} torrent(s) ===")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
