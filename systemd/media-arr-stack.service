@@ -1,0 +1,13 @@
+[Unit]
+Description=Media Arr Stack (Radarr + Prowlarr)
+After=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=%h/Containers/media-arr
+ExecStart=/usr/bin/docker compose --project-directory %h/Containers/media-arr up -d
+ExecStop=/usr/bin/docker compose --project-directory %h/Containers/media-arr stop
+
+[Install]
+WantedBy=default.target

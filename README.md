@@ -20,8 +20,9 @@ Pairs with [Mhdomer/stremio-dual-subtitles](https://github.com/Mhdomer/stremio-d
 - `bin/eject-hdd`: Cache flush, Samba share lock release, unmount, and USB drive power-off
 - `bin/stremio-addon-install`: Push any Stremio addon manifest directly to your cloud account
 - `bin/install-plex-sub-wrapper`: Pacman-safe `Plex Transcoder` wrapper scaling burned `inlineass` subtitles via `/etc/plex-sub-size.conf`
-- `systemd/`: User and system unit templates (`qbittorrent-nox`, `stremio-dual-subtitles`, `library-stack`, `plex-media-acl`)
+- `systemd/`: User and system unit templates (`qbittorrent-nox`, `stremio-dual-subtitles`, `library-stack`, `media-arr-stack`, `plex-media-acl`)
 - `docker/library/`: Hardened Docker Compose template for BookOrbit + Audiobookshelf
+- `docker/media-arr/`: Docker Compose template for Radarr + Prowlarr (`network_mode: host` for loopback `qbittorrent-nox` + `:rslave` removable HDD mount propagation)
 
 ## Quick Install
 

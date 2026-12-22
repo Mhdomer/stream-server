@@ -213,6 +213,7 @@ def main() -> int:
         description="NVMe-first media ingest: DualSub + ffsubsync + tv-audio + HDD copy/move + Plex/Jellyfin refresh."
     )
     parser.add_argument("path", help="Finished video file or folder (e.g. qBittorrent %%F)")
+    parser.add_argument("--category", default="", help="qBittorrent category (e.g. %%L); radarr/sonarr categories skip HDD copy and in-place remux")
     parser.add_argument("--type", choices=("auto", "movie", "series"), default="auto")
     parser.add_argument("--move", action="store_true", help="Delete NVMe source after verified HDD copy (avoid while seeding)")
     parser.add_argument("--no-move", action="store_true", help="Keep files on NVMe (skip HDD transfer)")
@@ -234,7 +235,9 @@ def main() -> int:
         return 0
 
     kind = detect_media_kind(target, videos, args.type)
-    log(f"=== media-ingest start ({kind}, {len(videos)} video(s)): {target} ===")
+    category = args.category.strip().lower()
+    arr_managed = category in {"radarr", "sonarr", "radarr-movies", "tv-sonarr"}
+    log(f"=== media-ingest start ({kind}, category={category or 'none'}, {len(videos)} video(s)): {target} ===")
 
     if not args.no_subs and os.path.exists(DUALSUB_BIN):
         sub_cmd = [DUALSUB_BIN]
@@ -247,6 +250,11 @@ def main() -> int:
         if args.no_sync:
             sub_cmd.append("--no-sync")
         run_step(sub_cmd, "dualsub", args.dry_run)
+
+    if arr_managed:
+        log(f"Category '{category}' is managed by *arr; skipping in-place tv-audio and HDD copy to prevent duplicate imports.")
+        log(f"=== media-ingest complete: {os.path.basename(target)} ===")
+        return 0
 
     if not args.no_audio and os.path.exists(TV_AUDIO_BIN):
         audio_cmd = [TV_AUDIO_BIN, "--no-refresh", target]
