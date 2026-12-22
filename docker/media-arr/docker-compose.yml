@@ -59,3 +59,24 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+
+  jellyseerr:
+    image: ghcr.io/seerr-team/seerr:latest
+    container_name: jellyseerr
+    init: true
+    user: "${PUID:-1000}:${PGID:-1000}"
+    network_mode: host
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      - TZ=${TZ:-UTC}
+      - PORT=5055
+      - LOG_LEVEL=info
+    volumes:
+      - ./jellyseerr/config:/app/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:5055/api/v1/status || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
