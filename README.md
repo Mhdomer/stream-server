@@ -22,7 +22,7 @@ Pairs with [Mhdomer/stremio-dual-subtitles](https://github.com/Mhdomer/stremio-d
 - `bin/eject-hdd`: Cache flush, Samba share lock release, unmount, and USB drive power-off
 - `bin/stremio-addon-install`: Push any Stremio addon manifest directly to your cloud account
 - `bin/install-plex-sub-wrapper`: Pacman-safe `Plex Transcoder` wrapper scaling burned `inlineass` subtitles via `/etc/plex-sub-size.conf`
-- `systemd/`: User and system unit templates (`qbittorrent-nox`, `stremio-dual-subtitles`, `library-stack`, `media-arr-stack`, `media-clean.{service,timer}`, `plex-media-acl`)
+- `systemd/`: User and system unit templates (`qbittorrent-nox`, `stremio-dual-subtitles`, `stremio-service`, `library-stack`, `media-arr-stack`, `media-clean.{service,timer}`, `plex-media-acl`, `jellyfin-media-acl`)
 - `docker/library/`: Hardened Docker Compose template for BookOrbit + Audiobookshelf
 - `docker/media-arr/`: Docker Compose template for Radarr + Sonarr + Prowlarr + Jellyseerr (`network_mode: host` for loopback `qbittorrent-nox` + `:rslave` removable HDD mount propagation)
 
@@ -32,7 +32,7 @@ Pairs with [Mhdomer/stremio-dual-subtitles](https://github.com/Mhdomer/stremio-d
 bash install.sh
 ```
 
-`install.sh` symlinks `bin/media-ingest`, `bin/tv-audio`, `bin/eject-hdd`, and `bin/stremio-addon-install` into `~/.local/bin/`.
+`install.sh` symlinks `bin/media-ingest`, `bin/media-queue`, `bin/media-clean`, `bin/tv-audio`, `bin/eject-hdd`, and `bin/stremio-addon-install` into `~/.local/bin/`.
 
 ## Secrets Hygiene
 
@@ -40,3 +40,4 @@ No tokens, passwords, private hostnames, or drive UUIDs are committed to this re
 - `~/.config/tv-audio/plex.token`
 - `~/.config/media-ingest/jellyfin.token`
 - `docker/library/.env`
+- `docker/media-arr/.env`

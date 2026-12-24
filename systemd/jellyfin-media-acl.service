@@ -1,0 +1,7 @@
+[Unit]
+Description=Grant jellyfin traverse ACL on /run/media/<user>
+ConditionPathExists=/run/media/YOUR_USER
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/setfacl -m u:jellyfin:rx /run/media/YOUR_USER

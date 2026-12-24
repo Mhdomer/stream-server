@@ -1,0 +1,13 @@
+[Unit]
+Description=Stremio Streaming Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/YOUR_USER/.local/share/stremio-service/stremio-runtime /opt/stremio/server.js
+Restart=always
+RestartSec=5
+WorkingDirectory=/home/YOUR_USER
+
+[Install]
+WantedBy=default.target
