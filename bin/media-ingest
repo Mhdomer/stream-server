@@ -2,7 +2,7 @@
 """NVMe-first media ingest pipeline (qBittorrent AutoRun hook + manual CLI).
 
 Runs on finished downloads before relocating to an external media drive:
-  1. DualSub (SubDL -> SubSource -> Hybrid -> OpenSubtitles + ffsubsync + Plex TV sizing)
+  1. DualSub (SubDL -> SubSource -> Hybrid -> OpenSubtitles + ffsubsync + Plex TV sizing + standalone .ar.srt)
   2. tv-audio (adds default Stereo AAC track on NVMe, verified via ffprobe)
   3. Size-verified copy (or --move) of video + .srt sidecars to HDD Movies / TV folder
   4. Refresh Plex and Jellyfin libraries
@@ -220,6 +220,7 @@ def main() -> int:
     parser.add_argument("--no-subs", action="store_true", help="Skip DualSub subtitle fetch/sync")
     parser.add_argument("--no-audio", action="store_true", help="Skip tv-audio Stereo AAC check/conversion")
     parser.add_argument("--no-plex-tv", action="store_true", help="Do not add <font size=34> Plex TV Arabic sizing")
+    parser.add_argument("--no-primary-sub", action="store_true", help="Do not save standalone synced primary-language (.ar.srt) sidecar alongside dual sub")
     parser.add_argument("--no-sync", action="store_true", help="Skip ffsubsync waveform alignment")
     parser.add_argument("-n", "--dry-run", action="store_true", help="Show planned pipeline actions without modifying files")
     args = parser.parse_args()
@@ -247,6 +248,8 @@ def main() -> int:
             sub_cmd += ["--folder", target]
         if not args.no_plex_tv:
             sub_cmd.append("--plex-tv")
+        if not args.no_primary_sub:
+            sub_cmd.append("--also-primary")
         if args.no_sync:
             sub_cmd.append("--no-sync")
         run_step(sub_cmd, "dualsub", args.dry_run)

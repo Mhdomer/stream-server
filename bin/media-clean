@@ -188,10 +188,10 @@ def cleanup_leftover_download_dir(content_path: str) -> None:
         except OSError:
             pass
     else:
-        # Single-file torrent: clean matching sidecar .ara.ind.srt if video is gone
+        # Single-file torrent: clean matching sidecar .srt files if video is gone
         if not os.path.exists(real):
             stem = os.path.splitext(real)[0]
-            for suffix in (".ara.ind.srt", ".ar.id.srt", ".id.srt"):
+            for suffix in (".ara.ind.srt", ".ar.id.srt", ".id.srt", ".ar.srt", ".ara.srt"):
                 cand = stem + suffix
                 if os.path.isfile(cand):
                     try:
